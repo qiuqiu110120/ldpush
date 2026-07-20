@@ -1,0 +1,48 @@
+services:
+  linuxdo-monitor:
+    build: .
+    container_name: linuxdo-monitor
+    restart: unless-stopped
+    init: true
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      SOURCE_URL: ${SOURCE_URL:-https://linux.do/hot.json}
+      POLL_INTERVAL: ${POLL_INTERVAL:-300}
+      REQUEST_TIMEOUT: ${REQUEST_TIMEOUT:-30}
+      RETRY_INTERVAL: ${RETRY_INTERVAL:-60}
+      INITIAL_PUSH: ${INITIAL_PUSH:-false}
+      MAX_INITIAL_PUSH: ${MAX_INITIAL_PUSH:-10}
+      WHITELIST_KEYWORDS: ${WHITELIST_KEYWORDS:-}
+      BLACKLIST_KEYWORDS: ${BLACKLIST_KEYWORDS:-}
+      FILTER_CASE_SENSITIVE: ${FILTER_CASE_SENSITIVE:-false}
+      INCLUDE_CONTENT: ${INCLUDE_CONTENT:-true}
+      CONTENT_MAX_LENGTH: ${CONTENT_MAX_LENGTH:-1200}
+      DETAIL_URL_TEMPLATE: ${DETAIL_URL_TEMPLATE:-}
+      LINUXDO_COOKIE: ${LINUXDO_COOKIE:-}
+      BROWSER_IMPERSONATE: ${BROWSER_IMPERSONATE:-chrome}
+      USER_AGENT: ${USER_AGENT:-}
+      HTTPS_PROXY: ${HTTPS_PROXY:-}
+      NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1}
+      TLS_VERIFY: ${TLS_VERIFY:-true}
+      PUSH_STDOUT: ${PUSH_STDOUT:-false}
+      PUSH_WEBHOOK_URL: ${PUSH_WEBHOOK_URL:-}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      BARK_URL: ${BARK_URL:-}
+      SERVERCHAN_SENDKEY: ${SERVERCHAN_SENDKEY:-}
+      NTFY_URL: ${NTFY_URL:-}
+      WXPUSHER_APP_TOKEN: ${WXPUSHER_APP_TOKEN:-}
+      WXPUSHER_UIDS: ${WXPUSHER_UIDS:-}
+      WXPUSHER_TOPIC_IDS: ${WXPUSHER_TOPIC_IDS:-}
+    volumes:
+      - monitor-data:/data
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+
+volumes:
+  monitor-data:

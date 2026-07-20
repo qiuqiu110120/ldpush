@@ -1,0 +1,9 @@
+.git
+.env
+1.txt
+2.txt
+test_monitor.py
+__pycache__/
+*.pyc
+data/
+.test-deps/
