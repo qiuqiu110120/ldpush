@@ -24,6 +24,11 @@ services:
       CONTENT_MAX_LENGTH: ${CONTENT_MAX_LENGTH:-1200}
       DETAIL_URL_TEMPLATE: ${DETAIL_URL_TEMPLATE:-}
       LINUXDO_COOKIE: ${LINUXDO_COOKIE:-}
+      COOKIE_FILE: ${COOKIE_FILE:-/data/cookie.txt}
+      COOKIE_AUTO_REFRESH: ${COOKIE_AUTO_REFRESH:-false}
+      FLARESOLVERR_URL: ${FLARESOLVERR_URL:-}
+      FLARESOLVERR_TIMEOUT: ${FLARESOLVERR_TIMEOUT:-60}
+      COOKIE_REFRESH_MIN_INTERVAL: ${COOKIE_REFRESH_MIN_INTERVAL:-120}
       BROWSER_IMPERSONATE: ${BROWSER_IMPERSONATE:-chrome}
       USER_AGENT: ${USER_AGENT:-}
       HTTPS_PROXY: ${HTTPS_PROXY:-}
@@ -43,6 +48,17 @@ services:
       - monitor-data:/data
     tmpfs:
       - /tmp:size=16m,mode=1777
+
+  # optional auto cookie refresh
+  flaresolverr:
+    image: ghcr.io/flaresolverr/flaresolverr:latest
+    container_name: flaresolverr
+    restart: unless-stopped
+    environment:
+      LOG_LEVEL: info
+      TZ: ${TZ:-Asia/Shanghai}
+    profiles:
+      - cookie-refresh
 
 volumes:
   monitor-data:

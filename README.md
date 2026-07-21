@@ -73,7 +73,15 @@ WXPUSHER_TOPIC_IDS=123,456
 
 程序会把帖子标题作为摘要，把“标题 + 首帖正文 + 链接”作为文字内容，并设置帖子链接为原文地址。APP_TOKEN 属于敏感信息，只应保存在 `.env` 中。
 
-如果服务器直接请求 linux.do 被拦截，可把浏览器请求中的完整 Cookie 配到 `LINUXDO_COOKIE`。Cookie 属于敏感信息，不要提交 `.env`。
+????????? linux.do ??????????????? Cookie ?? `LINUXDO_COOKIE`?Cookie ??????????? `.env`?
+
+?? 403 ?????
+
+1. ?????? `https://linux.do/` ?????/???
+2. ??????? ? Network??????? `linux.do` ???
+3. ????????? `Cookie`??? `.env` ? `LINUXDO_COOKIE`?
+4. ?? `docker compose up -d --build` ??????
+5. ?? 403??? `HTTPS_PROXY` ???? linux.do ?????????????????
 
 如果容器需要通过代理联网，在 `.env` 中设置 `HTTPS_PROXY`。代理运行在 Docker 宿主机时不要填写 `127.0.0.1`，应填写容器可访问的宿主机地址，例如 `http://host.docker.internal:7890`（Docker Desktop）或宿主机局域网 IP。
 
@@ -91,6 +99,26 @@ docker compose down
 # 连同去重状态一起清除；下次启动会重新建立基线
 docker compose down -v
 ```
+
+
+## Cookie 自动替换
+
+Cookie 会过期。程序支持两种替换方式：
+
+1. **手动热更新**：把新 Cookie 写入 `COOKIE_FILE`（默认 `/data/cookie.txt`），下一轮检查自动生效，无需重启。
+2. **自动刷新**：配置 `FLARESOLVERR_URL` 并开启 `COOKIE_AUTO_REFRESH=true`。遇到 403 时会调用 FlareSolverr 过 Cloudflare 验证，把新 Cookie 写回文件并重试请求。
+
+```dotenv
+COOKIE_FILE=/data/cookie.txt
+COOKIE_AUTO_REFRESH=true
+FLARESOLVERR_URL=http://flaresolverr:8191
+```
+
+```bash
+docker compose --profile cookie-refresh up -d --build
+```
+
+说明：FlareSolverr 不是 100% 稳定；失败时仍可手动更新 Cookie 文件。Cookie 保存在 `/data/cookie.txt`，请勿提交到 Git。
 
 ## 本地验证
 

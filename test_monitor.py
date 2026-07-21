@@ -7,6 +7,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 from monitor import (
+    fetch_json_payload,
+    set_runtime_cookie,
+    normalize_cookie_header,
+    load_cookie_file_if_changed,
+    cookies_list_to_header,
     Config,
     DEFAULT_TOPIC_BASE_URL,
     Topic,
@@ -49,6 +54,11 @@ class MonitorTests(unittest.TestCase):
             include_content=False,
             content_max_length=1800,
             detail_url_template="https://linux.do/t/{id}.json?track_visit=true&forceLoad=true",
+            cookie_file=root / "cookie.txt",
+            cookie_auto_refresh=False,
+            flaresolverr_url="",
+            flaresolverr_timeout=60,
+            cookie_refresh_min_interval=120,
         )
 
     def test_parse_provided_capture(self):
@@ -260,6 +270,62 @@ class MonitorTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(RuntimeError, "WxPusher rejected"):
                 push_topic(Topic(9, "Title", "https://linux.do/t/topic/9"), 10)
+
+
+    def test_cookie_file_hot_reload(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = self.config(directory)
+            set_runtime_cookie("")
+            config.cookie_file.write_text("a=1; b=2\n", encoding="utf-8")
+            self.assertTrue(load_cookie_file_if_changed(config))
+            self.assertFalse(load_cookie_file_if_changed(config))
+            config.cookie_file.write_text("cf_clearance=new\n", encoding="utf-8")
+            self.assertTrue(load_cookie_file_if_changed(config))
+
+    def test_cookies_list_to_header(self):
+        header = cookies_list_to_header(
+            [
+                {"name": "cf_clearance", "value": "abc"},
+                {"name": "_t", "value": "token"},
+                {"name": "", "value": "x"},
+            ]
+        )
+        self.assertEqual("cf_clearance=abc; _t=token", header)
+        self.assertEqual("a=1; b=2", normalize_cookie_header("Cookie: a=1;  b=2;"))
+
+    def test_fetch_retries_after_cookie_refresh(self):
+        payload = {"topic_list": {"topics": [{"id": 9, "title": "After refresh"}]}}
+        with tempfile.TemporaryDirectory() as directory:
+            config = replace(
+                self.config(directory),
+                cookie_auto_refresh=True,
+                flaresolverr_url="http://flaresolverr:8191",
+            )
+            state = {"step": 0}
+
+            class SeqSession:
+                def get(self, *args, **kwargs):
+                    state["step"] += 1
+                    if state["step"] == 1:
+                        raise RuntimeError("HTTP Error 403: Forbidden")
+
+                    class Response:
+                        status_code = 200
+
+                        def raise_for_status(self):
+                            return None
+
+                        def json(self):
+                            return payload
+
+                    return Response()
+
+            with patch("monitor.get_browser_session", return_value=SeqSession()), patch(
+                "monitor.warm_browser_session", return_value=None
+            ), patch("monitor.maybe_refresh_cookie", return_value=True) as refresh:
+                result = fetch_json_payload(config, "https://linux.do/hot.json")
+                self.assertEqual(9, result["topic_list"]["topics"][0]["id"])
+                refresh.assert_called()
 
 
 if __name__ == "__main__":

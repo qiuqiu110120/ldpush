@@ -82,6 +82,11 @@ class Config:
     include_content: bool
     content_max_length: int
     detail_url_template: str
+    cookie_file: Path
+    cookie_auto_refresh: bool
+    flaresolverr_url: str
+    flaresolverr_timeout: int
+    cookie_refresh_min_interval: int
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -89,6 +94,8 @@ class Config:
         detail_url_template = (os.getenv("DETAIL_URL_TEMPLATE") or DEFAULT_DETAIL_URL_TEMPLATE).strip()
         if "{id}" not in detail_url_template:
             raise ValueError("DETAIL_URL_TEMPLATE must contain {id}")
+        cookie_file = Path(os.getenv("COOKIE_FILE", str(state_file.parent / "cookie.txt")))
+        flaresolverr_url = os.getenv("FLARESOLVERR_URL", "").strip().rstrip("/")
         return cls(
             source_url=os.getenv("SOURCE_URL", DEFAULT_SOURCE_URL).rstrip(),
             topic_base_url=os.getenv("TOPIC_BASE_URL", DEFAULT_TOPIC_BASE_URL).rstrip("/"),
@@ -117,6 +124,11 @@ class Config:
             include_content=env_bool("INCLUDE_CONTENT", True),
             content_max_length=env_int("CONTENT_MAX_LENGTH", 1200, 100),
             detail_url_template=detail_url_template,
+            cookie_file=cookie_file,
+            cookie_auto_refresh=env_bool("COOKIE_AUTO_REFRESH", bool(flaresolverr_url)),
+            flaresolverr_url=flaresolverr_url,
+            flaresolverr_timeout=env_int("FLARESOLVERR_TIMEOUT", 60, 10),
+            cookie_refresh_min_interval=env_int("COOKIE_REFRESH_MIN_INTERVAL", 120, 30),
         )
 
 
@@ -279,54 +291,354 @@ def parse_capture_file(path: Path) -> dict[str, Any]:
     raise ValueError(f"no Discourse JSON response found in {path}")
 
 
-def fetch_json_payload(
-    config: Config,
-    url: str,
-    extra_headers: dict[str, str] | None = None,
-) -> dict[str, Any]:
+_BROWSER_SESSION = None
+_BROWSER_SESSION_KEY: tuple[Any, ...] | None = None
+_BROWSER_WARMED = False
+_RUNTIME_COOKIE = ""
+_RUNTIME_USER_AGENT = ""
+_COOKIE_FILE_MTIME: float | None = None
+_LAST_COOKIE_REFRESH_AT = 0.0
+_DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+def website_origin(url: str) -> str:
+    parsed = urllib.parse.urlparse(url)
+    if not parsed.scheme or not parsed.netloc:
+        return "https://linux.do"
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def normalize_cookie_header(value: str) -> str:
+    cookie = value.strip()
+    if cookie.lower().startswith("cookie:"):
+        cookie = cookie.split(":", 1)[1].strip()
+    cookie = re.sub(r"\s*;\s*", "; ", cookie)
+    return cookie.strip().strip(";")
+
+
+def cookies_list_to_header(cookies: list[Any]) -> str:
+    pairs: list[str] = []
+    for item in cookies:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        value = item.get("value")
+        if not name or value is None:
+            continue
+        pairs.append(f"{name}={value}")
+    return "; ".join(pairs)
+
+
+def set_runtime_cookie(cookie: str, user_agent: str = "") -> None:
+    global _RUNTIME_COOKIE, _RUNTIME_USER_AGENT
+    _RUNTIME_COOKIE = normalize_cookie_header(cookie)
+    if user_agent:
+        _RUNTIME_USER_AGENT = user_agent.strip()
+    reset_browser_session()
+
+
+def save_cookie_file(path: Path, cookie: str) -> None:
+    global _COOKIE_FILE_MTIME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(normalize_cookie_header(cookie) + "\n", encoding="utf-8")
+    temporary.replace(path)
+    try:
+        _COOKIE_FILE_MTIME = path.stat().st_mtime
+    except OSError:
+        _COOKIE_FILE_MTIME = None
+
+
+def load_cookie_file_if_changed(config: Config) -> bool:
+    global _COOKIE_FILE_MTIME, _RUNTIME_COOKIE
+    path = config.cookie_file
+    if not path.exists():
+        return False
+    try:
+        mtime = path.stat().st_mtime
+        content = path.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        LOG.warning("cannot read cookie file %s: %s", path, exc)
+        return False
+    if not content:
+        return False
+    cookie = normalize_cookie_header(content)
+    # Compare content as well as mtime: Windows mtime resolution can be 1 second.
+    if cookie == _RUNTIME_COOKIE and _COOKIE_FILE_MTIME is not None and mtime == _COOKIE_FILE_MTIME:
+        return False
+    if cookie == _RUNTIME_COOKIE:
+        _COOKIE_FILE_MTIME = mtime
+        return False
+    _RUNTIME_COOKIE = cookie
+    _COOKIE_FILE_MTIME = mtime
+    reset_browser_session()
+    LOG.info("loaded cookie from %s", path)
+    return True
+
+
+def current_cookie(config: Config) -> str:
+    load_cookie_file_if_changed(config)
+    if _RUNTIME_COOKIE:
+        return _RUNTIME_COOKIE
+    return config.cookie
+
+
+def current_user_agent(config: Config) -> str:
+    if _RUNTIME_USER_AGENT:
+        return _RUNTIME_USER_AGENT
+    return config.user_agent
+
+
+def browser_session_key(config: Config) -> tuple[Any, ...]:
+    return (
+        config.browser_impersonate,
+        config.proxy_url,
+        config.tls_verify,
+        current_cookie(config),
+        current_user_agent(config),
+        website_origin(config.source_url),
+    )
+
+
+def reset_browser_session() -> None:
+    global _BROWSER_SESSION, _BROWSER_SESSION_KEY, _BROWSER_WARMED
+    session = _BROWSER_SESSION
+    _BROWSER_SESSION = None
+    _BROWSER_SESSION_KEY = None
+    _BROWSER_WARMED = False
+    if session is not None:
+        close = getattr(session, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
+
+
+def default_browser_headers(config: Config, extra_headers: dict[str, str] | None = None) -> dict[str, str]:
+    origin = website_origin(config.source_url)
     headers = {
         "Accept": "application/json, text/javascript, */*; q=0.01",
-        "Accept-Encoding": "identity",
-        "Referer": "https://linux.do/",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        "Cache-Control": "no-cache",
+        "Pragma": "no-cache",
+        "Referer": f"{origin}/",
+        "Origin": origin,
+        "Sec-Fetch-Dest": "empty",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Site": "same-origin",
         "X-Requested-With": "XMLHttpRequest",
         "Discourse-Present": "true",
         "Discourse-Track-View": "true",
     }
-    if config.user_agent:
-        headers["User-Agent"] = config.user_agent
-    if config.cookie:
-        headers["Cookie"] = config.cookie
+    user_agent = current_user_agent(config)
+    cookie = current_cookie(config)
+    if user_agent:
+        headers["User-Agent"] = user_agent
+    if cookie:
+        headers["Cookie"] = cookie
     headers.update(extra_headers or {})
+    return headers
 
-    # linux.do is behind Cloudflare. curl_cffi supplies a real browser TLS/HTTP2
-    # fingerprint; plain urllib commonly receives HTTP 403 even with the same headers.
+
+def cloudflare_hint(status_code: int | None = None) -> str:
+    details = []
+    if status_code is not None:
+        details.append(f"HTTP {status_code}")
+    details.append(
+        "likely Cloudflare/WAF blocked this server IP. "
+        "Update COOKIE_FILE/LINUXDO_COOKIE, enable FLARESOLVERR_URL for auto refresh, "
+        "or set HTTPS_PROXY to a network that can open linux.do."
+    )
+    return " ".join(details)
+
+
+def is_forbidden_error(exc: Exception, status_code: int | None = None) -> bool:
+    if status_code is None:
+        status_code = getattr(exc, "status", None) or getattr(exc, "code", None)
+        response = getattr(exc, "response", None)
+        if status_code is None and response is not None:
+            status_code = getattr(response, "status_code", None)
+    message = str(exc)
+    return status_code == 403 or "403" in message or "cloudflare" in message.lower()
+
+
+def raise_website_error(exc: Exception, status_code: int | None = None) -> None:
+    if is_forbidden_error(exc, status_code):
+        raise RuntimeError(f"website request failed: {cloudflare_hint(status_code or 403)}") from exc
+    raise RuntimeError(f"website request failed: {exc}") from exc
+
+
+def refresh_cookie_via_flaresolverr(config: Config) -> str:
+    if not config.flaresolverr_url:
+        raise RuntimeError("FLARESOLVERR_URL is not configured")
+    origin = website_origin(config.source_url)
+    endpoint = config.flaresolverr_url
+    if not endpoint.endswith("/v1"):
+        endpoint = f"{endpoint}/v1"
+    payload: dict[str, Any] = {
+        "cmd": "request.get",
+        "url": f"{origin}/",
+        "maxTimeout": config.flaresolverr_timeout * 1000,
+    }
+    if config.proxy_url:
+        payload["proxy"] = {"url": config.proxy_url}
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    request = urllib.request.Request(
+        endpoint,
+        data=body,
+        headers={"Content-Type": "application/json", "User-Agent": "linuxdo-monitor/1.0"},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=config.flaresolverr_timeout + 15) as response:
+        charset = response.headers.get_content_charset() or "utf-8"
+        result = json.loads(response.read().decode(charset))
+    if not isinstance(result, dict):
+        raise RuntimeError("FlareSolverr returned non-object JSON")
+    if result.get("status") != "ok":
+        raise RuntimeError(f"FlareSolverr failed: {result.get('message') or result}")
+    solution = result.get("solution") or {}
+    if not isinstance(solution, dict):
+        raise RuntimeError("FlareSolverr response missing solution")
+    cookies = solution.get("cookies") or []
+    cookie_header = cookies_list_to_header(cookies if isinstance(cookies, list) else [])
+    if not cookie_header:
+        raise RuntimeError("FlareSolverr returned empty cookies")
+    user_agent = str(solution.get("userAgent") or "").strip()
+    set_runtime_cookie(cookie_header, user_agent)
+    save_cookie_file(config.cookie_file, cookie_header)
+    LOG.info("refreshed cookie via FlareSolverr and saved to %s", config.cookie_file)
+    return cookie_header
+
+
+def maybe_refresh_cookie(config: Config, force: bool = False) -> bool:
+    global _LAST_COOKIE_REFRESH_AT
+    if not config.cookie_auto_refresh:
+        return False
+    if not config.flaresolverr_url:
+        return False
+    now = time.time()
+    if not force and now - _LAST_COOKIE_REFRESH_AT < config.cookie_refresh_min_interval:
+        LOG.info(
+            "skip cookie refresh; minimum interval is %d seconds",
+            config.cookie_refresh_min_interval,
+        )
+        return False
+    _LAST_COOKIE_REFRESH_AT = now
+    refresh_cookie_via_flaresolverr(config)
+    return True
+
+
+def get_browser_session(config: Config):
+    global _BROWSER_SESSION, _BROWSER_SESSION_KEY, _BROWSER_WARMED
+    key = browser_session_key(config)
+    if _BROWSER_SESSION is not None and _BROWSER_SESSION_KEY == key:
+        return _BROWSER_SESSION
+
+    reset_browser_session()
     try:
         from curl_cffi import requests as browser_requests
     except ImportError:
-        LOG.warning("curl_cffi is unavailable; falling back to urllib (Cloudflare may return 403)")
-        headers.setdefault(
-            "User-Agent",
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        )
-        request = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(request, timeout=config.request_timeout) as response:
-            charset = response.headers.get_content_charset() or "utf-8"
-            payload = json.loads(response.read().decode(charset))
-    else:
-        try:
-            response = browser_requests.get(
+        return None
+
+    session = browser_requests.Session()
+    session.impersonate = config.browser_impersonate
+    session.verify = config.tls_verify
+    if config.proxy_url:
+        session.proxies = {"http": config.proxy_url, "https": config.proxy_url}
+    user_agent = current_user_agent(config)
+    cookie = current_cookie(config)
+    if user_agent:
+        session.headers["User-Agent"] = user_agent
+    if cookie:
+        session.headers["Cookie"] = cookie
+    _BROWSER_SESSION = session
+    _BROWSER_SESSION_KEY = key
+    _BROWSER_WARMED = False
+    return session
+
+
+def warm_browser_session(config: Config, session) -> None:
+    global _BROWSER_WARMED
+    if _BROWSER_WARMED:
+        return
+    origin = website_origin(config.source_url)
+    headers = {
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        "Cache-Control": "no-cache",
+        "Pragma": "no-cache",
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "none",
+        "Sec-Fetch-User": "?1",
+        "Upgrade-Insecure-Requests": "1",
+    }
+    user_agent = current_user_agent(config)
+    cookie = current_cookie(config)
+    if user_agent:
+        headers["User-Agent"] = user_agent
+    if cookie:
+        headers["Cookie"] = cookie
+    try:
+        response = session.get(f"{origin}/", headers=headers, timeout=config.request_timeout, allow_redirects=True)
+        if response.status_code == 403:
+            raise RuntimeError("HTTP Error 403: Forbidden")
+        _BROWSER_WARMED = True
+    except Exception as exc:
+        reset_browser_session()
+        raise
+
+
+def fetch_json_payload(
+    config: Config,
+    url: str,
+    extra_headers: dict[str, str] | None = None,
+    *,
+    allow_cookie_refresh: bool = True,
+) -> dict[str, Any]:
+    load_cookie_file_if_changed(config)
+    headers = default_browser_headers(config, extra_headers)
+
+    # linux.do is behind Cloudflare. curl_cffi supplies a real browser TLS/HTTP2
+    # fingerprint; plain urllib commonly receives HTTP 403 even with the same headers.
+    session = get_browser_session(config)
+    try:
+        if session is None:
+            LOG.warning("curl_cffi is unavailable; falling back to urllib (Cloudflare may return 403)")
+            headers.setdefault("User-Agent", current_user_agent(config) or _DEFAULT_USER_AGENT)
+            request = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(request, timeout=config.request_timeout) as response:
+                charset = response.headers.get_content_charset() or "utf-8"
+                payload = json.loads(response.read().decode(charset))
+        else:
+            warm_browser_session(config, session)
+            response = session.get(
                 url,
                 headers=headers,
-                impersonate=config.browser_impersonate,
                 timeout=config.request_timeout,
-                proxy=config.proxy_url or None,
-                verify=config.tls_verify,
+                allow_redirects=True,
             )
+            if response.status_code == 403:
+                reset_browser_session()
+                raise RuntimeError("HTTP Error 403: Forbidden")
             response.raise_for_status()
             payload = response.json()
-        except Exception as exc:
-            raise RuntimeError(f"website request failed: {exc}") from exc
+    except Exception as exc:
+        if allow_cookie_refresh and is_forbidden_error(exc):
+            try:
+                if maybe_refresh_cookie(config, force=True):
+                    LOG.info("retrying request after cookie refresh")
+                    return fetch_json_payload(config, url, extra_headers, allow_cookie_refresh=False)
+            except Exception as refresh_exc:
+                LOG.error("cookie auto-refresh failed: %s", refresh_exc)
+        if is_forbidden_error(exc) or getattr(getattr(exc, "response", None), "status_code", None) == 403:
+            reset_browser_session()
+        raise_website_error(exc)
+
     if not isinstance(payload, dict):
         raise ValueError("website returned a non-object JSON response")
     return payload
@@ -666,6 +978,17 @@ def main() -> int:
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
     channels = configured_channels()
+    if config.cookie:
+        set_runtime_cookie(config.cookie, config.user_agent)
+    load_cookie_file_if_changed(config)
+    if config.cookie_auto_refresh and config.flaresolverr_url:
+        LOG.info(
+            "cookie auto-refresh enabled via FlareSolverr (%s); cookie file=%s",
+            config.flaresolverr_url,
+            config.cookie_file,
+        )
+    elif config.cookie_file:
+        LOG.info("cookie file watched at %s", config.cookie_file)
     LOG.info("monitoring %s every %d seconds; channels=%s", config.source_url, config.poll_interval, channels)
     if not channels:
         LOG.warning("no push channel configured; new topics will be retried until a channel is configured")
