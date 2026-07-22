@@ -136,8 +136,28 @@ STATE_FILE=./data/state.json PUSH_STDOUT=true python monitor.py --once
 
 ## 判定规则
 
-当前监控源是 `/hot.json`，因此“更新”指一个此前未记录的主题 ID 出现在热门列表中；旧主题因为新回复而改变排序不会重复推送。若想监控最新发布主题，可在 `.env` 中改为：
+可分别监听热门、最新、新主题，也可以同时监听：
 
 ```dotenv
-SOURCE_URL=https://linux.do/latest.json
+# 只监听热门
+MONITOR_SOURCES=hot
+
+# 只监听最新
+MONITOR_SOURCES=latest
+
+# 只监听新主题
+MONITOR_SOURCES=new
+
+# 同时监听三个列表
+MONITOR_SOURCES=hot,latest,new
 ```
+
+内置名称对应接口：
+
+- `hot` → `https://linux.do/hot.json`
+- `latest` → `https://linux.do/latest.json`
+- `new` → `https://linux.do/new.json`
+
+程序会合并所有启用列表，并按主题 ID 全局去重。同一帖子同时出现在 hot、latest、new 时只推送一次；旧主题因为新回复改变排序也不会重复推送。单个列表临时失败时，其他成功列表仍会继续处理。
+
+旧版 `SOURCE_URL` 配置仍然兼容。只有 `MONITOR_SOURCES` 为空时，`SOURCE_URL` 才会作为自定义单接口使用。

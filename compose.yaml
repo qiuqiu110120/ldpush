@@ -11,6 +11,7 @@ services:
       - ALL
     environment:
       TZ: ${TZ:-Asia/Shanghai}
+      MONITOR_SOURCES: ${MONITOR_SOURCES:-hot}
       SOURCE_URL: ${SOURCE_URL:-https://linux.do/hot.json}
       POLL_INTERVAL: ${POLL_INTERVAL:-300}
       REQUEST_TIMEOUT: ${REQUEST_TIMEOUT:-30}

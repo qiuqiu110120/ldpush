@@ -7,7 +7,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from monitor import (
+    configured_source_urls,
     fetch_json_payload,
+    fetch_topics_from_sources,
     set_runtime_cookie,
     normalize_cookie_header,
     load_cookie_file_if_changed,
@@ -20,6 +22,7 @@ from monitor import (
     format_topic_message,
     parse_capture_file,
     parse_keywords,
+    parse_monitor_sources,
     push_topic,
     run_once,
     topic_filter_result,
@@ -110,6 +113,80 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual("B & C", topics[0].title)
         self.assertEqual("A", topics[1].title)
         self.assertEqual([2], [topic.topic_id for topic in topics_not_seen(topics, {1})])
+
+    def test_parse_monitor_sources(self):
+        self.assertEqual(("hot", "latest", "new"), parse_monitor_sources("hot,latest,new,hot"))
+        self.assertEqual((), parse_monitor_sources(""))
+        with self.assertRaisesRegex(ValueError, "invalid values"):
+            parse_monitor_sources("hot,unknown")
+
+    def test_config_selects_multiple_sources(self):
+        with patch.dict(
+            os.environ,
+            {"MONITOR_SOURCES": "latest,new", "SOURCE_URL": "https://example.test/custom.json"},
+            clear=True,
+        ):
+            config = Config.from_env()
+        self.assertEqual(
+            ("https://linux.do/latest.json", "https://linux.do/new.json"),
+            configured_source_urls(config),
+        )
+
+    def test_config_keeps_custom_source_url_compatibility(self):
+        with patch.dict(
+            os.environ,
+            {"MONITOR_SOURCES": "", "SOURCE_URL": "https://example.test/custom.json"},
+            clear=True,
+        ):
+            config = Config.from_env()
+        self.assertEqual(("https://example.test/custom.json",), configured_source_urls(config))
+
+    def test_multiple_sources_merge_topics_by_id(self):
+        hot_payload = {
+            "topic_list": {
+                "topics": [
+                    {"id": 1, "title": "Hot only"},
+                    {"id": 2, "title": "Shared"},
+                ]
+            }
+        }
+        latest_payload = {
+            "topic_list": {
+                "topics": [
+                    {"id": 2, "title": "Shared"},
+                    {"id": 3, "title": "Latest only"},
+                ]
+            }
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            config = replace(
+                self.config(directory),
+                source_urls=("https://linux.do/hot.json", "https://linux.do/latest.json"),
+            )
+            with patch("monitor.fetch_payload", side_effect=[hot_payload, latest_payload]):
+                topics = fetch_topics_from_sources(config)
+        self.assertEqual({1, 2, 3}, {topic.topic_id for topic in topics})
+
+    def test_multiple_sources_continue_after_one_failure(self):
+        payload = {"topic_list": {"topics": [{"id": 7, "title": "Available"}]}}
+        with tempfile.TemporaryDirectory() as directory:
+            config = replace(
+                self.config(directory),
+                source_urls=("https://linux.do/hot.json", "https://linux.do/new.json"),
+            )
+            with patch("monitor.fetch_payload", side_effect=[RuntimeError("hot failed"), payload]):
+                topics = fetch_topics_from_sources(config)
+        self.assertEqual([7], [topic.topic_id for topic in topics])
+
+    def test_multiple_sources_fail_when_all_fail(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = replace(
+                self.config(directory),
+                source_urls=("https://linux.do/hot.json", "https://linux.do/new.json"),
+            )
+            with patch("monitor.fetch_payload", side_effect=RuntimeError("offline")):
+                with self.assertRaisesRegex(RuntimeError, "all monitoring sources failed"):
+                    fetch_topics_from_sources(config)
 
     def test_capture_without_response_fails(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -293,7 +370,7 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual("cf_clearance=abc; _t=token", header)
         self.assertEqual("a=1; b=2", normalize_cookie_header("Cookie: a=1;  b=2;"))
 
-    def test_fetch_retries_after_cookie_refresh(self):
+    def test_fetch_falls_back_to_flaresolverr(self):
         payload = {"topic_list": {"topics": [{"id": 9, "title": "After refresh"}]}}
         with tempfile.TemporaryDirectory() as directory:
             config = replace(
@@ -301,31 +378,16 @@ class MonitorTests(unittest.TestCase):
                 cookie_auto_refresh=True,
                 flaresolverr_url="http://flaresolverr:8191",
             )
-            state = {"step": 0}
-
-            class SeqSession:
+            class FailingSession:
                 def get(self, *args, **kwargs):
-                    state["step"] += 1
-                    if state["step"] == 1:
-                        raise RuntimeError("HTTP Error 403: Forbidden")
+                    raise RuntimeError("HTTP Error 403: Forbidden")
 
-                    class Response:
-                        status_code = 200
-
-                        def raise_for_status(self):
-                            return None
-
-                        def json(self):
-                            return payload
-
-                    return Response()
-
-            with patch("monitor.get_browser_session", return_value=SeqSession()), patch(
+            with patch("monitor.get_browser_session", return_value=FailingSession()), patch(
                 "monitor.warm_browser_session", return_value=None
-            ), patch("monitor.maybe_refresh_cookie", return_value=True) as refresh:
+            ), patch("monitor.fetch_json_via_flaresolverr", return_value=payload) as solver:
                 result = fetch_json_payload(config, "https://linux.do/hot.json")
                 self.assertEqual(9, result["topic_list"]["topics"][0]["id"])
-                refresh.assert_called()
+                solver.assert_called_once_with(config, "https://linux.do/hot.json")
 
 
 if __name__ == "__main__":

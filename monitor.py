@@ -16,6 +16,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from html.parser import HTMLParser
@@ -28,6 +29,11 @@ STOP = False
 DEFAULT_SOURCE_URL = "https://linux.do/hot.json"
 DEFAULT_TOPIC_BASE_URL = "https://linux.do/t/topic"
 DEFAULT_DETAIL_URL_TEMPLATE = "https://linux.do/t/{id}.json?track_visit=true&forceLoad=true"
+SOURCE_URLS = {
+    "hot": "https://linux.do/hot.json",
+    "latest": "https://linux.do/latest.json",
+    "new": "https://linux.do/new.json",
+}
 
 
 def env_bool(name: str, default: bool = False) -> bool:
@@ -59,6 +65,17 @@ def parse_list(value: str) -> list[str]:
     return list(parse_keywords(value))
 
 
+def parse_monitor_sources(value: str) -> tuple[str, ...]:
+    names = tuple(name.casefold() for name in parse_keywords(value))
+    if not names:
+        return ()
+    invalid = [name for name in names if name not in SOURCE_URLS]
+    if invalid:
+        allowed = ", ".join(SOURCE_URLS)
+        raise ValueError(f"MONITOR_SOURCES contains invalid values: {', '.join(invalid)}; allowed: {allowed}")
+    return tuple(dict.fromkeys(names))
+
+
 @dataclass(frozen=True)
 class Config:
     source_url: str
@@ -87,6 +104,7 @@ class Config:
     flaresolverr_url: str
     flaresolverr_timeout: int
     cookie_refresh_min_interval: int
+    source_urls: tuple[str, ...] = ()
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -96,8 +114,16 @@ class Config:
             raise ValueError("DETAIL_URL_TEMPLATE must contain {id}")
         cookie_file = Path(os.getenv("COOKIE_FILE", str(state_file.parent / "cookie.txt")))
         flaresolverr_url = os.getenv("FLARESOLVERR_URL", "").strip().rstrip("/")
+        source_names = parse_monitor_sources(os.getenv("MONITOR_SOURCES", ""))
+        custom_source_url = os.getenv("SOURCE_URL", "").strip()
+        if source_names:
+            source_urls = tuple(SOURCE_URLS[name] for name in source_names)
+        elif custom_source_url:
+            source_urls = (custom_source_url,)
+        else:
+            source_urls = (DEFAULT_SOURCE_URL,)
         return cls(
-            source_url=os.getenv("SOURCE_URL", DEFAULT_SOURCE_URL).rstrip(),
+            source_url=source_urls[0],
             topic_base_url=os.getenv("TOPIC_BASE_URL", DEFAULT_TOPIC_BASE_URL).rstrip("/"),
             poll_interval=env_int("POLL_INTERVAL", 300, 15),
             request_timeout=env_int("REQUEST_TIMEOUT", 30, 1),
@@ -129,6 +155,7 @@ class Config:
             flaresolverr_url=flaresolverr_url,
             flaresolverr_timeout=env_int("FLARESOLVERR_TIMEOUT", 60, 10),
             cookie_refresh_min_interval=env_int("COOKIE_REFRESH_MIN_INTERVAL", 120, 30),
+            source_urls=source_urls,
         )
 
 
@@ -298,6 +325,8 @@ _RUNTIME_COOKIE = ""
 _RUNTIME_USER_AGENT = ""
 _COOKIE_FILE_MTIME: float | None = None
 _LAST_COOKIE_REFRESH_AT = 0.0
+_FLARESOLVERR_SESSION_ID = ""
+_FLARESOLVERR_DIRECT_MODE = False
 _DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -472,13 +501,119 @@ def raise_website_error(exc: Exception, status_code: int | None = None) -> None:
     raise RuntimeError(f"website request failed: {exc}") from exc
 
 
+def flaresolverr_endpoint(config: Config) -> str:
+    endpoint = config.flaresolverr_url
+    if not endpoint.endswith("/v1"):
+        endpoint = f"{endpoint}/v1"
+    return endpoint
+
+
+def call_flaresolverr(config: Config, payload: dict[str, Any]) -> dict[str, Any]:
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    request = urllib.request.Request(
+        flaresolverr_endpoint(config),
+        data=body,
+        headers={"Content-Type": "application/json", "User-Agent": "linuxdo-monitor/1.0"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=config.flaresolverr_timeout + 15) as response:
+            charset = response.headers.get_content_charset() or "utf-8"
+            result = json.loads(response.read().decode(charset))
+    except urllib.error.HTTPError as exc:
+        response_body = exc.read().decode("utf-8", errors="replace")
+        try:
+            error_result = json.loads(response_body)
+            message = error_result.get("message") or response_body
+        except json.JSONDecodeError:
+            message = response_body or str(exc)
+        raise RuntimeError(f"FlareSolverr HTTP {exc.code}: {message}") from exc
+    if not isinstance(result, dict):
+        raise RuntimeError("FlareSolverr returned non-object JSON")
+    if result.get("status") != "ok":
+        raise RuntimeError(f"FlareSolverr failed: {result.get('message') or result}")
+    return result
+
+
+def ensure_flaresolverr_session(config: Config) -> str:
+    global _FLARESOLVERR_SESSION_ID
+    if _FLARESOLVERR_SESSION_ID:
+        return _FLARESOLVERR_SESSION_ID
+    session_id = f"ldpush-{uuid.uuid4().hex[:16]}"
+    call_flaresolverr(config, {"cmd": "sessions.create", "session": session_id})
+    _FLARESOLVERR_SESSION_ID = session_id
+    LOG.info("created FlareSolverr browser session")
+    return session_id
+
+
+def reset_flaresolverr_session(config: Config) -> None:
+    global _FLARESOLVERR_SESSION_ID, _FLARESOLVERR_DIRECT_MODE
+    session_id = _FLARESOLVERR_SESSION_ID
+    _FLARESOLVERR_SESSION_ID = ""
+    _FLARESOLVERR_DIRECT_MODE = False
+    if not session_id or not config.flaresolverr_url:
+        return
+    try:
+        call_flaresolverr(config, {"cmd": "sessions.destroy", "session": session_id})
+    except Exception as exc:
+        LOG.warning("cannot destroy FlareSolverr session: %s", exc)
+
+
+def parse_flaresolverr_json(response_text: str) -> dict[str, Any]:
+    text = response_text.strip()
+    if text.startswith("{"):
+        payload = json.loads(text)
+    else:
+        match = re.search(r"<pre[^>]*>(.*?)</pre>", text, flags=re.IGNORECASE | re.DOTALL)
+        if not match:
+            raise ValueError("FlareSolverr browser response is not JSON")
+        payload = json.loads(html.unescape(match.group(1)))
+    if not isinstance(payload, dict):
+        raise ValueError("FlareSolverr target response is not a JSON object")
+    return payload
+
+
+def apply_flaresolverr_solution(config: Config, solution: dict[str, Any]) -> None:
+    cookies = solution.get("cookies") or []
+    cookie_header = cookies_list_to_header(cookies if isinstance(cookies, list) else [])
+    user_agent = str(solution.get("userAgent") or "").strip()
+    if cookie_header:
+        set_runtime_cookie(cookie_header, user_agent)
+        save_cookie_file(config.cookie_file, cookie_header)
+        LOG.info("updated Cloudflare cookie from FlareSolverr")
+
+
+def fetch_json_via_flaresolverr(config: Config, url: str) -> dict[str, Any]:
+    global _FLARESOLVERR_DIRECT_MODE
+    if not config.flaresolverr_url:
+        raise RuntimeError("FLARESOLVERR_URL is not configured")
+    session_id = ensure_flaresolverr_session(config)
+    request_payload: dict[str, Any] = {
+        "cmd": "request.get",
+        "url": url,
+        "session": session_id,
+        "session_ttl_minutes": 15,
+        "maxTimeout": config.flaresolverr_timeout * 1000,
+        "waitInSeconds": 1,
+        "disableMedia": True,
+    }
+    result = call_flaresolverr(config, request_payload)
+    solution = result.get("solution") or {}
+    if not isinstance(solution, dict):
+        raise RuntimeError("FlareSolverr response missing solution")
+    status = int(solution.get("status") or 0)
+    if status != 200:
+        raise RuntimeError(f"FlareSolverr target returned HTTP {status}")
+    apply_flaresolverr_solution(config, solution)
+    payload = parse_flaresolverr_json(str(solution.get("response") or ""))
+    _FLARESOLVERR_DIRECT_MODE = True
+    return payload
+
+
 def refresh_cookie_via_flaresolverr(config: Config) -> str:
     if not config.flaresolverr_url:
         raise RuntimeError("FLARESOLVERR_URL is not configured")
     origin = website_origin(config.source_url)
-    endpoint = config.flaresolverr_url
-    if not endpoint.endswith("/v1"):
-        endpoint = f"{endpoint}/v1"
     payload: dict[str, Any] = {
         "cmd": "request.get",
         "url": f"{origin}/",
@@ -486,20 +621,7 @@ def refresh_cookie_via_flaresolverr(config: Config) -> str:
     }
     if config.proxy_url:
         payload["proxy"] = {"url": config.proxy_url}
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    request = urllib.request.Request(
-        endpoint,
-        data=body,
-        headers={"Content-Type": "application/json", "User-Agent": "linuxdo-monitor/1.0"},
-        method="POST",
-    )
-    with urllib.request.urlopen(request, timeout=config.flaresolverr_timeout + 15) as response:
-        charset = response.headers.get_content_charset() or "utf-8"
-        result = json.loads(response.read().decode(charset))
-    if not isinstance(result, dict):
-        raise RuntimeError("FlareSolverr returned non-object JSON")
-    if result.get("status") != "ok":
-        raise RuntimeError(f"FlareSolverr failed: {result.get('message') or result}")
+    result = call_flaresolverr(config, payload)
     solution = result.get("solution") or {}
     if not isinstance(solution, dict):
         raise RuntimeError("FlareSolverr response missing solution")
@@ -600,6 +722,8 @@ def fetch_json_payload(
     *,
     allow_cookie_refresh: bool = True,
 ) -> dict[str, Any]:
+    if _FLARESOLVERR_DIRECT_MODE and config.cookie_auto_refresh and config.flaresolverr_url:
+        return fetch_json_via_flaresolverr(config, url)
     load_cookie_file_if_changed(config)
     headers = default_browser_headers(config, extra_headers)
 
@@ -628,13 +752,13 @@ def fetch_json_payload(
             response.raise_for_status()
             payload = response.json()
     except Exception as exc:
-        if allow_cookie_refresh and is_forbidden_error(exc):
+        if allow_cookie_refresh and config.cookie_auto_refresh and config.flaresolverr_url:
+            LOG.warning("direct website request failed; retrying through FlareSolverr: %s", exc)
             try:
-                if maybe_refresh_cookie(config, force=True):
-                    LOG.info("retrying request after cookie refresh")
-                    return fetch_json_payload(config, url, extra_headers, allow_cookie_refresh=False)
-            except Exception as refresh_exc:
-                LOG.error("cookie auto-refresh failed: %s", refresh_exc)
+                return fetch_json_via_flaresolverr(config, url)
+            except Exception as solver_exc:
+                reset_flaresolverr_session(config)
+                LOG.error("FlareSolverr fetch failed: %s", solver_exc)
         if is_forbidden_error(exc) or getattr(getattr(exc, "response", None), "status_code", None) == 403:
             reset_browser_session()
         raise_website_error(exc)
@@ -644,8 +768,41 @@ def fetch_json_payload(
     return payload
 
 
-def fetch_payload(config: Config) -> dict[str, Any]:
-    return fetch_json_payload(config, config.source_url)
+def configured_source_urls(config: Config) -> tuple[str, ...]:
+    return config.source_urls or (config.source_url,)
+
+
+def fetch_payload(config: Config, url: str | None = None) -> dict[str, Any]:
+    return fetch_json_payload(config, url or config.source_url)
+
+
+def source_name(url: str) -> str:
+    path = urllib.parse.urlparse(url).path.rstrip("/")
+    name = path.rsplit("/", 1)[-1]
+    return name.removesuffix(".json") or url
+
+
+def fetch_topics_from_sources(config: Config) -> list[Topic]:
+    merged: dict[int, Topic] = {}
+    failures: list[str] = []
+    successful_sources = 0
+    for url in configured_source_urls(config):
+        try:
+            payload = fetch_payload(config, url)
+            topics = extract_topics(payload, config.topic_base_url)
+            successful_sources += 1
+            LOG.info("source %s returned %d topics", source_name(url), len(topics))
+            for topic in topics:
+                merged.setdefault(topic.topic_id, topic)
+        except Exception as exc:
+            failures.append(f"{source_name(url)}: {exc}")
+            LOG.error("source %s failed: %s", source_name(url), exc)
+
+    if successful_sources == 0:
+        raise RuntimeError("all monitoring sources failed: " + "; ".join(failures))
+    if failures:
+        LOG.warning("continuing with %d successful source(s); %d failed", successful_sources, len(failures))
+    return list(merged.values())
 
 
 def fetch_topic_content(topic: Topic, config: Config) -> str:
@@ -868,8 +1025,7 @@ def topic_filter_result(topic: Topic, config: Config) -> tuple[bool, str]:
 
 
 def run_once(config: Config) -> int:
-    payload = fetch_payload(config)
-    topics = extract_topics(payload, config.topic_base_url)
+    topics = fetch_topics_from_sources(config)
     if not topics:
         raise RuntimeError("website response contains no topics")
     touch_heartbeat(config.heartbeat_file)
@@ -989,7 +1145,12 @@ def main() -> int:
         )
     elif config.cookie_file:
         LOG.info("cookie file watched at %s", config.cookie_file)
-    LOG.info("monitoring %s every %d seconds; channels=%s", config.source_url, config.poll_interval, channels)
+    LOG.info(
+        "monitoring sources=%s every %d seconds; channels=%s",
+        [source_name(url) for url in configured_source_urls(config)],
+        config.poll_interval,
+        channels,
+    )
     if not channels:
         LOG.warning("no push channel configured; new topics will be retried until a channel is configured")
     if os.getenv("WXPUSHER_APP_TOKEN") and "wxpusher" not in channels:
